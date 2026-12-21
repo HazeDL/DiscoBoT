@@ -10,7 +10,7 @@ import aiosqlite
 
 load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
-WEBHOOK_URL = os.getenv("WEBHOOK_URL")  # ссылка на вебхук
+WEBHOOK_URL = os.getenv("WEBHOOK_URL")
 
 DB_PATH = "bot.db"
 
@@ -21,7 +21,7 @@ intents.members = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
 
-# Для авто-обновления: (channel_id, message_id) -> {"period": str, "last_text": str, "webhook": bool}
+# (channel_id, message_id) -> {"period": str, "last_embed_hash": str, "guild_id": int}
 AUTO_MESSAGES = {}
 
 
@@ -29,25 +29,18 @@ async def init_db():
     async with aiosqlite.connect(DB_PATH) as db:
         await db.executescript("""
             CREATE TABLE IF NOT EXISTS daily_stats (
-                user_id INTEGER,
-                guild_id INTEGER,
-                date TEXT,
-                messages INTEGER DEFAULT 0,
-                voice_seconds INTEGER DEFAULT 0,
+                user_id INTEGER, guild_id INTEGER, date TEXT,
+                messages INTEGER DEFAULT 0, voice_seconds INTEGER DEFAULT 0,
                 PRIMARY KEY (user_id, guild_id, date)
             );
             CREATE TABLE IF NOT EXISTS user_levels (
-                user_id INTEGER,
-                guild_id INTEGER,
-                total_xp INTEGER DEFAULT 0,
-                level INTEGER DEFAULT 0,
+                user_id INTEGER, guild_id INTEGER,
+                total_xp INTEGER DEFAULT 0, level INTEGER DEFAULT 0,
                 PRIMARY KEY (user_id, guild_id)
             );
             CREATE TABLE IF NOT EXISTS voice_sessions (
-                user_id INTEGER,
-                guild_id INTEGER,
-                channel_id INTEGER,
-                join_time INTEGER,
+                user_id INTEGER, guild_id INTEGER,
+                channel_id INTEGER, join_time INTEGER,
                 PRIMARY KEY (user_id, guild_id)
             );
         """)
@@ -96,29 +89,17 @@ async def get_stats(guild_id, period="today"):
     async with aiosqlite.connect(DB_PATH) as db:
         if period == "today":
             today = time.strftime("%Y-%m-%d")
-            query = """
-                SELECT user_id, SUM(messages), SUM(voice_seconds)
-                FROM daily_stats
-                WHERE guild_id=? AND date=?
-                GROUP BY user_id
-            """
+            query = """SELECT user_id, SUM(messages), SUM(voice_seconds)
+                       FROM daily_stats WHERE guild_id=? AND date=? GROUP BY user_id"""
             params = (guild_id, today)
         elif period == "week":
             date_from = (datetime.date.today() - datetime.timedelta(days=7)).isoformat()
-            query = """
-                SELECT user_id, SUM(messages), SUM(voice_seconds)
-                FROM daily_stats
-                WHERE guild_id=? AND date >= ?
-                GROUP BY user_id
-            """
+            query = """SELECT user_id, SUM(messages), SUM(voice_seconds)
+                       FROM daily_stats WHERE guild_id=? AND date >= ? GROUP BY user_id"""
             params = (guild_id, date_from)
         else:
-            query = """
-                SELECT user_id, SUM(messages), SUM(voice_seconds)
-                FROM daily_stats
-                WHERE guild_id=?
-                GROUP BY user_id
-            """
+            query = """SELECT user_id, SUM(messages), SUM(voice_seconds)
+                       FROM daily_stats WHERE guild_id=? GROUP BY user_id"""
             params = (guild_id,)
         async with db.execute(query, params) as cur:
             rows = await cur.fetchall()
@@ -133,53 +114,56 @@ async def get_stats(guild_id, period="today"):
                 data[uid] = [0, 0]
             data[uid][1] += secs
 
-    ordered = sorted(
+    return sorted(
         ((uid, vals[0], vals[1]) for uid, vals in data.items()),
         key=lambda x: (x[1] + x[2] / 60),
         reverse=True
     )[:10]
-    return ordered
 
 
-def format_stats_styled(guild, rows, period):
-    """Формат сообщения в стиле Discohook (заголовок, абзацы, разделители)."""
+def build_stats_embed(guild, rows, period):
     titles = {
-        "today": "Статистика за сегодня",
-        "week": "Статистика за неделю",
-        "all": "Статистика за всё время",
+        "today": "Статистика сервера за сегодня",
+        "week": "Статистика сервера за неделю",
+        "all": "Статистика сервера за всё время",
+    }
+    period_text = {
+        "today": "сегодняшний день",
+        "week": "последние семь дней",
+        "all": "всё время существования сервера",
     }
     title = titles[period]
+    span = period_text[period]
 
     if not rows:
-        top_block = "> Пока нет данных. Активность появится, как только участники начнут общаться и заходить в голосовые каналы."
+        description = "Пока нет данных. Активность появится, как только участники начнут общаться и заходить в голосовые каналы."
+        top_value = "—"
         summary = "Статистика обновляется в реальном времени."
     else:
         lines = []
         for i, (uid, msg, voice) in enumerate(rows, 1):
             member = guild.get_member(uid)
             name = member.display_name if member else f"User {uid}"
-            minutes = voice // 60
-            seconds = voice % 60
-            lines.append(f"{i}. **{name}** — {msg} сообщений, {minutes} мин. {seconds} сек. в голосе")
-        top_block = "\n".join(lines)
+            minutes, seconds = divmod(voice, 60)
+            lines.append(f"**{i}. {name}** — {msg} сообщений, {minutes} мин. {seconds} сек. в голосе")
+        top_value = "\n".join(lines)
         total_msgs = sum(m for _, m, _ in rows)
         total_voice = sum(v for _, _, v in rows) // 60
-        summary = (
-            f"За указанный период участники отправили **{total_msgs}** сообщений "
+        description = (
+            f"За {span} участники отправили **{total_msgs}** сообщений "
             f"и провели в голосовых каналах **{total_voice}** минут."
         )
+        summary = "Данные автоматически пересчитываются в реальном времени."
 
-    text = (
-        f"**{title} — статистика сервера**\n"
-        f"{summary}\n"
-        f"▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔\n"
-        f"> {top_block}\n"
-        f"▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔\n"
-        f"### Активность в реальном времени\n"
-        f"Данные автоматически пересчитываются с учётом текущих голосовых сессий и новых сообщений. "
-        f"Нажмите кнопку ниже, чтобы переключить период."
+    embed = discord.Embed(
+        title=title,
+        description=description,
+        color=discord.Color.from_rgb(88, 101, 242),
     )
-    return text
+    embed.add_field(name="Топ участников", value=top_value, inline=False)
+    embed.add_field(name="Активность в реальном времени", value=summary, inline=False)
+    embed.set_footer(text="Статистика сервера • обновляется автоматически")
+    return embed
 
 
 class StatsView(discord.ui.View):
@@ -196,8 +180,8 @@ class StatsView(discord.ui.View):
             if key in AUTO_MESSAGES:
                 AUTO_MESSAGES[key]["period"] = period
         rows = await get_stats(self.guild.id, period)
-        text = format_stats_styled(self.guild, rows, period)
-        await interaction.response.edit_message(content=text, view=self)
+        embed = build_stats_embed(self.guild, rows, period)
+        await interaction.response.edit_message(embed=embed, view=self)
 
     @discord.ui.button(label="Сегодня", style=discord.ButtonStyle.success)
     async def today_button(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -212,25 +196,22 @@ class StatsView(discord.ui.View):
         await self.refresh(interaction, "all")
 
 
-async def send_webhook_message(guild, period, content=None, view=None):
-    """Отправка сообщения через вебхук. Возвращает message_id или None."""
-    if not WEBHOOK_URL:
-        return None
+async def send_embed_via_webhook(embed, view=None):
+    """Отправляет embed через вебхук и возвращает (channel_id, message_id)."""
     async with aiohttp.ClientSession() as session:
         webhook = discord.Webhook.from_url(WEBHOOK_URL, session=session)
         msg = await webhook.send(
-            content=content,
+            embed=embed,
             username="Статистика сервера",
             avatar_url=None,
             wait=True,
             view=view,
         )
-        return msg.id if msg else None
+        return msg.channel.id, msg.id
 
 
 @tasks.loop(seconds=2)
 async def auto_update_loop():
-    """Каждые 2 секунды обновляет сообщения (не чаще, чем позволяет rate limit)."""
     if not AUTO_MESSAGES:
         return
     for key, info in list(AUTO_MESSAGES.items()):
@@ -242,8 +223,9 @@ async def auto_update_loop():
             continue
         try:
             rows = await get_stats(guild.id, period)
-            text = format_stats_styled(guild, rows, period)
-            if info.get("last_text") == text:
+            embed = build_stats_embed(guild, rows, period)
+            new_hash = str(hash(embed.to_dict().__str__()))
+            if info.get("last_hash") == new_hash:
                 continue
             channel = guild.get_channel(channel_id)
             if not channel:
@@ -251,8 +233,8 @@ async def auto_update_loop():
                 continue
             message = await channel.fetch_message(message_id)
             view = StatsView(guild, period, message_ref=(channel_id, message_id))
-            await message.edit(content=text, view=view)
-            AUTO_MESSAGES[key]["last_text"] = text
+            await message.edit(embed=embed, view=view)
+            AUTO_MESSAGES[key]["last_hash"] = new_hash
         except discord.NotFound:
             AUTO_MESSAGES.pop(key, None)
         except discord.HTTPException as e:
@@ -330,7 +312,7 @@ async def on_message(message):
     if message.author.bot or not message.guild:
         return
     if message.webhook_id is not None:
-        return  # игнорируем сообщения вебхуков
+        return
     async with aiosqlite.connect(DB_PATH) as db:
         today = time.strftime("%Y-%m-%d")
         await db.execute("""
@@ -349,29 +331,25 @@ async def on_message(message):
 @bot.command(name="stats")
 async def stats_command(ctx):
     rows = await get_stats(ctx.guild.id, "today")
-    text = format_stats_styled(ctx.guild, rows, "today")
+    embed = build_stats_embed(ctx.guild, rows, "today")
     view = StatsView(ctx.guild, "today", message_ref=(ctx.channel.id, 0))
 
-    # Отправка через вебхук (если URL задан)
-    msg = None
     if WEBHOOK_URL:
-        async with aiohttp.ClientSession() as session:
-            webhook = discord.Webhook.from_url(WEBHOOK_URL, session=session)
-            msg = await webhook.send(
-                content=text,
-                username="Статистика сервера",
-                wait=True,
-                view=view,
-            )
-    if not msg:
-        msg = await ctx.send(content=text, view=view)
-
-    view.message_ref = (ctx.channel.id, msg.id)
-    AUTO_MESSAGES[(ctx.channel.id, msg.id)] = {
-        "period": "today",
-        "last_text": text,
-        "guild_id": ctx.guild.id,
-    }
+        channel_id, message_id = await send_embed_via_webhook(embed, view)
+        view.message_ref = (channel_id, message_id)
+        AUTO_MESSAGES[(channel_id, message_id)] = {
+            "period": "today",
+            "last_hash": None,
+            "guild_id": ctx.guild.id,
+        }
+    else:
+        msg = await ctx.send(embed=embed, view=view)
+        view.message_ref = (ctx.channel.id, msg.id)
+        AUTO_MESSAGES[(ctx.channel.id, msg.id)] = {
+            "period": "today",
+            "last_hash": None,
+            "guild_id": ctx.guild.id,
+        }
 
 
 @bot.command(name="level")
