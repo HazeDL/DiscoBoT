@@ -3,7 +3,7 @@ import time
 import datetime
 import asyncio
 import discord
-from discord.ext import commands
+from discord.ext import commands, tasks
 from dotenv import load_dotenv
 import aiosqlite
 
@@ -17,6 +17,9 @@ intents.voice_states = True
 intents.members = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
+
+# (channel_id, message_id, guild_id) -> {"period": str, "last_text": str}
+AUTO_MESSAGES = {}
 
 
 async def init_db():
@@ -69,7 +72,6 @@ async def add_xp(user_id, guild_id, amount):
 
 
 async def get_live_voice_seconds(guild_id):
-    """Возвращает dict user_id -> секунды, набежавшие с момента входа в голос (сегодня)."""
     now = int(time.time())
     result = {}
     async with aiosqlite.connect(DB_PATH) as db:
@@ -87,7 +89,6 @@ async def get_live_voice_seconds(guild_id):
 
 
 async def get_stats(guild_id, period="today"):
-    """Возвращает список (user_id, messages, voice_seconds) с учётом живых голосовых сессий."""
     live = await get_live_voice_seconds(guild_id)
     async with aiosqlite.connect(DB_PATH) as db:
         if period == "today":
@@ -123,7 +124,6 @@ async def get_stats(guild_id, period="today"):
     for uid, msg, voice in rows:
         data[uid] = [msg or 0, voice or 0]
 
-    # Для «сегодня» и «недели» добавляем живое время в голосе
     if period in ("today", "week"):
         for uid, secs in live.items():
             if uid not in data:
@@ -138,33 +138,67 @@ async def get_stats(guild_id, period="today"):
     return ordered
 
 
-def format_stats(guild, rows, title):
+def format_stats_styled(guild, rows, period):
+    titles = {
+        "today": "Статистика сервера за сегодня",
+        "week": "Статистика сервера за неделю",
+        "all": "Статистика сервера за всё время",
+    }
+    period_text = {
+        "today": "сегодняшний день",
+        "week": "последние семь дней",
+        "all": "всё время существования сервера",
+    }
+    title = titles[period]
+    span = period_text[period]
+
     if not rows:
-        return f"**{title}**\nПока нет данных."
-    lines = [f"**{title}**"]
-    for i, (uid, msg, voice) in enumerate(rows, 1):
-        member = guild.get_member(uid)
-        name = member.display_name if member else f"User {uid}"
-        minutes = voice // 60
-        lines.append(f"{i}. {name} — {msg} сообщений, {minutes} мин. в голосе")
-    return "\n".join(lines)
+        top_block = "> Пока нет данных. Активность появится, как только участники начнут общаться и заходить в голосовые каналы."
+        summary = "Статистика обновляется в реальном времени."
+    else:
+        lines = []
+        for i, (uid, msg, voice) in enumerate(rows, 1):
+            member = guild.get_member(uid)
+            name = member.display_name if member else f"User {uid}"
+            minutes = voice // 60
+            seconds = voice % 60
+            lines.append(f"{i}. **{name}** — {msg} сообщений, {minutes} мин. {seconds} сек. в голосе")
+        top_block = "\n".join(lines)
+        total_msgs = sum(m for _, m, _ in rows)
+        total_voice = sum(v for _, _, v in rows) // 60
+        summary = (
+            f"За {span} участники отправили **{total_msgs}** сообщений "
+            f"и провели в голосовых каналах **{total_voice}** минут."
+        )
+
+    text = (
+        f"## {title}\n"
+        f"{summary}\n\n"
+        f"---\n"
+        f"> {top_block}\n\n"
+        f"---\n"
+        f"### Активность в реальном времени\n"
+        f"Данные автоматически пересчитываются с учётом текущих голосовых сессий и новых сообщений. "
+        f"Нажмите кнопку ниже, чтобы переключить период."
+    )
+    return text
 
 
 class StatsView(discord.ui.View):
-    def __init__(self, guild, period="today"):
+    def __init__(self, guild, period="today", message_ref=None):
         super().__init__(timeout=None)
         self.guild = guild
         self.period = period
+        self.message_ref = message_ref
 
     async def refresh(self, interaction: discord.Interaction, period: str):
         self.period = period
+        if self.message_ref:
+            key = (self.message_ref[0], self.message_ref[1], self.guild.id)
+            if key in AUTO_MESSAGES:
+                AUTO_MESSAGES[key]["period"] = period
         rows = await get_stats(self.guild.id, period)
-        title = {
-            "today": "Статистика за сегодня",
-            "week": "Статистика за неделю",
-            "all": "Статистика за всё время",
-        }[period]
-        text = format_stats(self.guild, rows, title)
+        text = format_stats_styled(self.guild, rows, period)
         await interaction.response.edit_message(content=text, view=self)
 
     @discord.ui.button(label="Сегодня", style=discord.ButtonStyle.success)
@@ -180,18 +214,47 @@ class StatsView(discord.ui.View):
         await self.refresh(interaction, "all")
 
 
-async def get_or_create_webhook(channel: discord.TextChannel):
-    webhooks = await channel.webhooks()
-    for wh in webhooks:
-        if wh.name == "StatsBot":
-            return wh
-    return await channel.create_webhook(name="StatsBot")
+@tasks.loop(seconds=2)
+async def auto_update_loop():
+    """Каждые 2 секунды пересчитывает данные и редактирует сообщения, только если текст изменился."""
+    if not AUTO_MESSAGES:
+        return
+    for key, info in list(AUTO_MESSAGES.items()):
+        channel_id, message_id, guild_id = key
+        period = info["period"]
+        guild = bot.get_guild(guild_id)
+        if not guild:
+            AUTO_MESSAGES.pop(key, None)
+            continue
+        channel = guild.get_channel(channel_id)
+        if not channel:
+            AUTO_MESSAGES.pop(key, None)
+            continue
+        try:
+            rows = await get_stats(guild_id, period)
+            text = format_stats_styled(guild, rows, period)
+            # Пропускаем редактирование, если текст не изменился
+            if info.get("last_text") == text:
+                continue
+            message = await channel.fetch_message(message_id)
+            view = StatsView(guild, period, message_ref=(channel_id, message_id))
+            await message.edit(content=text, view=view)
+            AUTO_MESSAGES[key]["last_text"] = text
+        except discord.NotFound:
+            AUTO_MESSAGES.pop(key, None)
+        except discord.HTTPException as e:
+            # 429 rate limit и прочие временные ошибки — просто ждём следующую итерацию
+            if e.status == 429:
+                await asyncio.sleep(5)
+            continue
 
 
 @bot.event
 async def on_ready():
     await init_db()
     await bot.change_presence(status=discord.Status.online)
+    if not auto_update_loop.is_running():
+        auto_update_loop.start()
     print(f"Бот запущен как {bot.user}")
 
 
@@ -201,7 +264,6 @@ async def on_voice_state_update(member, before, after):
         return
     now = int(time.time())
     async with aiosqlite.connect(DB_PATH) as db:
-        # Выход из голоса
         if before.channel is not None and after.channel is None:
             async with db.execute(
                 "SELECT join_time FROM voice_sessions WHERE user_id=? AND guild_id=?",
@@ -223,14 +285,12 @@ async def on_voice_state_update(member, before, after):
                 """, (member.id, member.guild.id, today, duration, duration))
                 await db.commit()
                 await add_xp(member.id, member.guild.id, duration // 60)
-        # Вход в голос
         elif before.channel is None and after.channel is not None:
             await db.execute(
                 "INSERT OR REPLACE INTO voice_sessions VALUES (?, ?, ?, ?)",
                 (member.id, member.guild.id, after.channel.id, now)
             )
             await db.commit()
-        # Переход между каналами
         elif before.channel != after.channel and after.channel is not None:
             async with db.execute(
                 "SELECT join_time FROM voice_sessions WHERE user_id=? AND guild_id=?",
@@ -275,9 +335,13 @@ async def on_message(message):
 @bot.command(name="stats")
 async def stats_command(ctx):
     rows = await get_stats(ctx.guild.id, "today")
-    text = format_stats(ctx.guild, rows, "Статистика за сегодня")
-    view = StatsView(ctx.guild, "today")
-    await ctx.send(content=text, view=view)
+    text = format_stats_styled(ctx.guild, rows, "today")
+    view = StatsView(ctx.guild, "today", message_ref=(ctx.channel.id, 0))
+    msg = await ctx.send(content=text, view=view)
+    # Обновляем ссылку на реальный message_id, чтобы авто-обновление работало
+    view.message_ref = (ctx.channel.id, msg.id)
+    key = (ctx.channel.id, msg.id, ctx.guild.id)
+    AUTO_MESSAGES[key] = {"period": "today", "last_text": text}
 
 
 @bot.command(name="level")
