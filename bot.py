@@ -195,7 +195,12 @@ async def on_voice_state_update(member, before, after):
             )
             await db.commit()
 
-
+@bot.event
+async def on_ready():
+    await init_db()
+    await bot.change_presence(status=discord.Status.online)
+    print(f"Бот запущен как {bot.user}")
+    
 @bot.event
 async def on_message(message):
     if message.author.bot or not message.guild:
