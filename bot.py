@@ -2,6 +2,7 @@ import os
 import time
 import datetime
 import asyncio
+import aiohttp
 import discord
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
@@ -9,6 +10,8 @@ import aiosqlite
 
 load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
+WEBHOOK_URL = os.getenv("WEBHOOK_URL")  # ссылка на вебхук
+
 DB_PATH = "bot.db"
 
 intents = discord.Intents.default()
@@ -18,7 +21,7 @@ intents.members = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
 
-# (channel_id, message_id, guild_id) -> {"period": str, "last_text": str}
+# Для авто-обновления: (channel_id, message_id) -> {"period": str, "last_text": str, "webhook": bool}
 AUTO_MESSAGES = {}
 
 
@@ -139,18 +142,13 @@ async def get_stats(guild_id, period="today"):
 
 
 def format_stats_styled(guild, rows, period):
+    """Формат сообщения в стиле Discohook (заголовок, абзацы, разделители)."""
     titles = {
-        "today": "Статистика сервера за сегодня",
-        "week": "Статистика сервера за неделю",
-        "all": "Статистика сервера за всё время",
-    }
-    period_text = {
-        "today": "сегодняшний день",
-        "week": "последние семь дней",
-        "all": "всё время существования сервера",
+        "today": "Статистика за сегодня",
+        "week": "Статистика за неделю",
+        "all": "Статистика за всё время",
     }
     title = titles[period]
-    span = period_text[period]
 
     if not rows:
         top_block = "> Пока нет данных. Активность появится, как только участники начнут общаться и заходить в голосовые каналы."
@@ -167,16 +165,16 @@ def format_stats_styled(guild, rows, period):
         total_msgs = sum(m for _, m, _ in rows)
         total_voice = sum(v for _, _, v in rows) // 60
         summary = (
-            f"За {span} участники отправили **{total_msgs}** сообщений "
+            f"За указанный период участники отправили **{total_msgs}** сообщений "
             f"и провели в голосовых каналах **{total_voice}** минут."
         )
 
     text = (
-        f"## {title}\n"
-        f"{summary}\n\n"
-        f"---\n"
-        f"> {top_block}\n\n"
-        f"---\n"
+        f"**{title} — статистика сервера**\n"
+        f"{summary}\n"
+        f"▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔\n"
+        f"> {top_block}\n"
+        f"▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔\n"
         f"### Активность в реальном времени\n"
         f"Данные автоматически пересчитываются с учётом текущих голосовых сессий и новых сообщений. "
         f"Нажмите кнопку ниже, чтобы переключить период."
@@ -194,7 +192,7 @@ class StatsView(discord.ui.View):
     async def refresh(self, interaction: discord.Interaction, period: str):
         self.period = period
         if self.message_ref:
-            key = (self.message_ref[0], self.message_ref[1], self.guild.id)
+            key = (self.message_ref[0], self.message_ref[1])
             if key in AUTO_MESSAGES:
                 AUTO_MESSAGES[key]["period"] = period
         rows = await get_stats(self.guild.id, period)
@@ -214,27 +212,42 @@ class StatsView(discord.ui.View):
         await self.refresh(interaction, "all")
 
 
+async def send_webhook_message(guild, period, content=None, view=None):
+    """Отправка сообщения через вебхук. Возвращает message_id или None."""
+    if not WEBHOOK_URL:
+        return None
+    async with aiohttp.ClientSession() as session:
+        webhook = discord.Webhook.from_url(WEBHOOK_URL, session=session)
+        msg = await webhook.send(
+            content=content,
+            username="Статистика сервера",
+            avatar_url=None,
+            wait=True,
+            view=view,
+        )
+        return msg.id if msg else None
+
+
 @tasks.loop(seconds=2)
 async def auto_update_loop():
-    """Каждые 2 секунды пересчитывает данные и редактирует сообщения, только если текст изменился."""
+    """Каждые 2 секунды обновляет сообщения (не чаще, чем позволяет rate limit)."""
     if not AUTO_MESSAGES:
         return
     for key, info in list(AUTO_MESSAGES.items()):
-        channel_id, message_id, guild_id = key
+        channel_id, message_id = key
         period = info["period"]
-        guild = bot.get_guild(guild_id)
+        guild = bot.get_guild(info["guild_id"])
         if not guild:
             AUTO_MESSAGES.pop(key, None)
             continue
-        channel = guild.get_channel(channel_id)
-        if not channel:
-            AUTO_MESSAGES.pop(key, None)
-            continue
         try:
-            rows = await get_stats(guild_id, period)
+            rows = await get_stats(guild.id, period)
             text = format_stats_styled(guild, rows, period)
-            # Пропускаем редактирование, если текст не изменился
             if info.get("last_text") == text:
+                continue
+            channel = guild.get_channel(channel_id)
+            if not channel:
+                AUTO_MESSAGES.pop(key, None)
                 continue
             message = await channel.fetch_message(message_id)
             view = StatsView(guild, period, message_ref=(channel_id, message_id))
@@ -243,7 +256,6 @@ async def auto_update_loop():
         except discord.NotFound:
             AUTO_MESSAGES.pop(key, None)
         except discord.HTTPException as e:
-            # 429 rate limit и прочие временные ошибки — просто ждём следующую итерацию
             if e.status == 429:
                 await asyncio.sleep(5)
             continue
@@ -317,6 +329,8 @@ async def on_voice_state_update(member, before, after):
 async def on_message(message):
     if message.author.bot or not message.guild:
         return
+    if message.webhook_id is not None:
+        return  # игнорируем сообщения вебхуков
     async with aiosqlite.connect(DB_PATH) as db:
         today = time.strftime("%Y-%m-%d")
         await db.execute("""
@@ -337,11 +351,27 @@ async def stats_command(ctx):
     rows = await get_stats(ctx.guild.id, "today")
     text = format_stats_styled(ctx.guild, rows, "today")
     view = StatsView(ctx.guild, "today", message_ref=(ctx.channel.id, 0))
-    msg = await ctx.send(content=text, view=view)
-    # Обновляем ссылку на реальный message_id, чтобы авто-обновление работало
+
+    # Отправка через вебхук (если URL задан)
+    msg = None
+    if WEBHOOK_URL:
+        async with aiohttp.ClientSession() as session:
+            webhook = discord.Webhook.from_url(WEBHOOK_URL, session=session)
+            msg = await webhook.send(
+                content=text,
+                username="Статистика сервера",
+                wait=True,
+                view=view,
+            )
+    if not msg:
+        msg = await ctx.send(content=text, view=view)
+
     view.message_ref = (ctx.channel.id, msg.id)
-    key = (ctx.channel.id, msg.id, ctx.guild.id)
-    AUTO_MESSAGES[key] = {"period": "today", "last_text": text}
+    AUTO_MESSAGES[(ctx.channel.id, msg.id)] = {
+        "period": "today",
+        "last_text": text,
+        "guild_id": ctx.guild.id,
+    }
 
 
 @bot.command(name="level")
