@@ -3,7 +3,7 @@ import aiosqlite
 
 from levels import (
     DB_PATH, get_stats, build_stats_embed, build_level_embed,
-    get_user_level, init_db
+    get_user_level, get_live_xp_breakdown, init_db
 )
 
 STATS_CHANNEL_NAME = "📊・статистика"
@@ -41,9 +41,7 @@ async def save_message(channel_id, key, message_id):
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("""
             CREATE TABLE IF NOT EXISTS bot_messages (
-                channel_id INTEGER,
-                key TEXT,
-                message_id INTEGER,
+                channel_id INTEGER, key TEXT, message_id INTEGER,
                 PRIMARY KEY (channel_id, key)
             )
         """)
@@ -70,7 +68,6 @@ async def ensure_stats_message(bot, guild, stats_ch):
 
 
 async def ensure_level_messages(bot, guild, levels_ch):
-    """Создаёт/обновляет по одному сообщению для каждого участника с активностью."""
     rows = await get_stats(guild.id, "all")
     active_ids = {uid for uid, _, _ in rows}
 
@@ -79,16 +76,11 @@ async def ensure_level_messages(bot, guild, levels_ch):
         if not member or member.bot:
             continue
 
-        level_row = await get_user_level(uid, guild.id)
-        total_xp, level = level_row if level_row else (0, 0)
+        messages, voice_seconds, live_xp, live_level, saved_xp, saved_level = \
+            await get_live_xp_breakdown(uid, guild.id)
 
-        messages = 0
-        voice_seconds = 0
-        for u, m, v in rows:
-            if u == uid:
-                messages = m
-                voice_seconds = v
-                break
+        total_xp = max(live_xp, saved_xp)
+        level = int((total_xp / 100) ** 0.5)
 
         embed = build_level_embed(guild, member, total_xp, level, messages, voice_seconds)
 
