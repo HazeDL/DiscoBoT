@@ -8,10 +8,15 @@ from discord.ext import commands, tasks
 from dotenv import load_dotenv
 import aiosqlite
 
+from levels import (
+    init_db, add_xp, get_user_level, get_live_voice_seconds,
+    get_stats, build_stats_embed, build_level_embed,
+    format_duration, plural, DB_PATH
+)
+
 load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
 WEBHOOK_URL = os.getenv("WEBHOOK_URL")
-DB_PATH = os.getenv("DB_PATH", "bot.db")
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -20,177 +25,7 @@ intents.members = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
 
-# (channel_id, message_id) -> {"period": str, "last_hash": str, "guild_id": int}
 AUTO_MESSAGES = {}
-
-
-async def init_db():
-    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.executescript("""
-            CREATE TABLE IF NOT EXISTS daily_stats (
-                user_id INTEGER, guild_id INTEGER, date TEXT,
-                messages INTEGER DEFAULT 0, voice_seconds INTEGER DEFAULT 0,
-                PRIMARY KEY (user_id, guild_id, date)
-            );
-            CREATE TABLE IF NOT EXISTS user_levels (
-                user_id INTEGER, guild_id INTEGER,
-                total_xp INTEGER DEFAULT 0, level INTEGER DEFAULT 0,
-                PRIMARY KEY (user_id, guild_id)
-            );
-            CREATE TABLE IF NOT EXISTS voice_sessions (
-                user_id INTEGER, guild_id INTEGER,
-                channel_id INTEGER, join_time INTEGER,
-                PRIMARY KEY (user_id, guild_id)
-            );
-        """)
-        await db.commit()
-
-
-async def add_xp(user_id, guild_id, amount):
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute(
-            "SELECT total_xp, level FROM user_levels WHERE user_id=? AND guild_id=?",
-            (user_id, guild_id)
-        ) as cur:
-            row = await cur.fetchone()
-        total_xp, level = row if row else (0, 0)
-        total_xp += amount
-        new_level = int((total_xp / 100) ** 0.5)
-        await db.execute("""
-            INSERT INTO user_levels (user_id, guild_id, total_xp, level)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(user_id, guild_id)
-            DO UPDATE SET total_xp=?, level=?
-        """, (user_id, guild_id, total_xp, new_level, total_xp, new_level))
-        await db.commit()
-        return new_level > level
-
-
-async def get_live_voice_seconds(guild_id):
-    now = int(time.time())
-    result = {}
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute(
-            "SELECT user_id, join_time FROM voice_sessions WHERE guild_id=?",
-            (guild_id,)
-        ) as cur:
-            rows = await cur.fetchall()
-    today_start = int(datetime.datetime.combine(datetime.date.today(), datetime.time.min).timestamp())
-    for user_id, join_time in rows:
-        start = max(join_time, today_start)
-        if now > start:
-            result[user_id] = now - start
-    return result
-
-
-async def get_stats(guild_id, period="today"):
-    live = await get_live_voice_seconds(guild_id)
-    async with aiosqlite.connect(DB_PATH) as db:
-        if period == "today":
-            today = time.strftime("%Y-%m-%d")
-            query = """SELECT user_id, SUM(messages), SUM(voice_seconds)
-                       FROM daily_stats WHERE guild_id=? AND date=? GROUP BY user_id"""
-            params = (guild_id, today)
-        elif period == "week":
-            date_from = (datetime.date.today() - datetime.timedelta(days=7)).isoformat()
-            query = """SELECT user_id, SUM(messages), SUM(voice_seconds)
-                       FROM daily_stats WHERE guild_id=? AND date >= ? GROUP BY user_id"""
-            params = (guild_id, date_from)
-        else:
-            query = """SELECT user_id, SUM(messages), SUM(voice_seconds)
-                       FROM daily_stats WHERE guild_id=? GROUP BY user_id"""
-            params = (guild_id,)
-        async with db.execute(query, params) as cur:
-            rows = await cur.fetchall()
-
-    data = {}
-    for uid, msg, voice in rows:
-        data[uid] = [msg or 0, voice or 0]
-
-    if period in ("today", "week"):
-        for uid, secs in live.items():
-            if uid not in data:
-                data[uid] = [0, 0]
-            data[uid][1] += secs
-
-    return sorted(
-        ((uid, vals[0], vals[1]) for uid, vals in data.items()),
-        key=lambda x: (x[1] + x[2] / 60),
-        reverse=True
-    )[:10]
-
-
-def plural(n, one, few, many):
-    n = abs(n) % 100
-    if 11 <= n <= 19:
-        return many
-    n %= 10
-    if n == 1:
-        return one
-    if 2 <= n <= 4:
-        return few
-    return many
-
-
-def format_duration(total_seconds: int) -> str:
-    total_seconds = int(total_seconds)
-    hours, rem = divmod(total_seconds, 3600)
-    minutes, seconds = divmod(rem, 60)
-    parts = []
-    if hours:
-        parts.append(f"{hours} {plural(hours, 'час', 'часа', 'часов')}")
-    if minutes or hours:
-        parts.append(f"{minutes} {plural(minutes, 'минута', 'минуты', 'минут')}")
-    parts.append(f"{seconds} {plural(seconds, 'секунда', 'секунды', 'секунд')}")
-    return " ".join(parts)
-
-
-def build_stats_embed(guild, rows, period):
-    titles = {
-        "today": "Статистика сервера за сегодня",
-        "week": "Статистика сервера за неделю",
-        "all": "Статистика сервера за всё время",
-    }
-    period_text = {
-        "today": "сегодняшний день",
-        "week": "последние семь дней",
-        "all": "всё время существования сервера",
-    }
-    title = titles[period]
-    span = period_text[period]
-
-    if not rows:
-        description = "Пока нет данных. Активность появится, как только участники начнут общаться и заходить в голосовые каналы."
-        top_value = "—"
-        summary = "Статистика обновляется в реальном времени."
-    else:
-        lines = []
-        for i, (uid, msg, voice) in enumerate(rows, 1):
-            member = guild.get_member(uid)
-            name = member.display_name if member else f"User {uid}"
-            duration_str = format_duration(voice)
-            msg_str = f"{msg} {plural(msg, 'сообщение', 'сообщения', 'сообщений')}"
-            lines.append(f"{i}. **{name}** - `{msg_str}`, `{duration_str}`")
-        top_value = "\n".join(lines)
-        total_msgs = sum(m for _, m, _ in rows)
-        total_voice = sum(v for _, _, v in rows)
-        total_msgs_str = f"{total_msgs} {plural(total_msgs, 'сообщение', 'сообщения', 'сообщений')}"
-        description = (
-            f"За {span} участники отправили `{total_msgs_str}` "
-            f"и провели в голосовых каналах `{format_duration(total_voice)}`."
-        )
-        summary = "Данные автоматически пересчитываются в реальном времени."
-
-    embed = discord.Embed(
-        title=title,
-        description=description,
-        color=discord.Color.from_rgb(88, 101, 242),
-    )
-    embed.add_field(name="Топ участников", value=top_value, inline=False)
-    embed.add_field(name="Активность в реальном времени", value=summary, inline=False)
-    embed.set_footer(text="Статистика сервера • обновляется автоматически")
-    return embed
 
 
 class StatsView(discord.ui.View):
@@ -340,8 +175,9 @@ async def on_message(message):
         return
     if message.webhook_id is not None:
         return
+
+    today = time.strftime("%Y-%m-%d")
     async with aiosqlite.connect(DB_PATH) as db:
-        today = time.strftime("%Y-%m-%d")
         await db.execute("""
             INSERT INTO daily_stats (user_id, guild_id, date, messages)
             VALUES (?, ?, ?, 1)
@@ -349,9 +185,11 @@ async def on_message(message):
             DO UPDATE SET messages = messages + 1
         """, (message.author.id, message.guild.id, today))
         await db.commit()
+
     leveled_up = await add_xp(message.author.id, message.guild.id, 1)
     if leveled_up:
         await message.channel.send(f"🎉 {message.author.mention} достиг нового уровня!")
+
     await bot.process_commands(message)
 
 
@@ -380,17 +218,22 @@ async def stats_command(ctx):
 
 
 @bot.command(name="level")
-async def level_command(ctx):
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute(
-            "SELECT total_xp, level FROM user_levels WHERE user_id=? AND guild_id=?",
-            (ctx.author.id, ctx.guild.id)
-        ) as cur:
-            row = await cur.fetchone()
-    if not row:
-        await ctx.send(f"{ctx.author.mention}, у тебя пока 0 опыта.")
-    else:
-        await ctx.send(f"{ctx.author.mention}, уровень {row[1]}, опыт {row[0]}.")
+async def level_command(ctx, member: discord.Member = None):
+    member = member or ctx.author
+    row = await get_user_level(member.id, ctx.guild.id)
+    total_xp, level = row if row else (0, 0)
+
+    rows = await get_stats(ctx.guild.id, "all")
+    messages = 0
+    voice_seconds = 0
+    for uid, msg, voice in rows:
+        if uid == member.id:
+            messages = msg
+            voice_seconds = voice
+            break
+
+    embed = build_level_embed(ctx.guild, member, total_xp, level, messages, voice_seconds)
+    await ctx.send(embed=embed)
 
 
 if __name__ == "__main__":
