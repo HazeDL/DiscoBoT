@@ -5,6 +5,7 @@ import asyncio
 import aiohttp
 import discord
 from discord.ext import commands, tasks
+from discord import app_commands
 from dotenv import load_dotenv
 import aiosqlite
 
@@ -14,9 +15,9 @@ from levels import (
     get_live_xp_breakdown, format_duration, plural, DB_PATH
 )
 from channels import (
-    ensure_channels, ensure_stats_message, ensure_level_messages,
+    ensure_stats_channel, ensure_stats_message,
     get_saved_message, save_message,
-    STATS_CHANNEL_NAME, LEVELS_CHANNEL_NAME
+    STATS_CHANNEL_NAME
 )
 
 load_dotenv()
@@ -109,8 +110,6 @@ async def auto_update_loop():
 
     for guild in bot.guilds:
         stats_ch = discord.utils.get(guild.text_channels, name=STATS_CHANNEL_NAME)
-        levels_ch = discord.utils.get(guild.text_channels, name=LEVELS_CHANNEL_NAME)
-
         if stats_ch:
             try:
                 msg_id = await get_saved_message(stats_ch.id, "stats")
@@ -125,12 +124,6 @@ async def auto_update_loop():
             except discord.HTTPException:
                 pass
 
-        if levels_ch:
-            try:
-                await ensure_level_messages(bot, guild, levels_ch)
-            except discord.HTTPException:
-                pass
-
 
 @bot.event
 async def on_ready():
@@ -138,15 +131,20 @@ async def on_ready():
     print("DB path:", os.path.abspath(DB_PATH))
     await bot.change_presence(status=discord.Status.online)
 
+    try:
+        synced = await bot.tree.sync()
+        print(f"Synced {len(synced)} command(s)")
+    except Exception as e:
+        print(f"Sync error: {e}")
+
     for guild in bot.guilds:
         try:
-            stats_ch, levels_ch = await ensure_channels(guild)
+            stats_ch = await ensure_stats_channel(guild)
             await ensure_stats_message(bot, guild, stats_ch)
-            await ensure_level_messages(bot, guild, levels_ch)
         except discord.Forbidden:
-            print(f"Нет прав для создания каналов на сервере {guild.name}")
+            print(f"Нет прав для создания канала на сервере {guild.name}")
         except discord.HTTPException as e:
-            print(f"Ошибка каналов на {guild.name}: {e}")
+            print(f"Ошибка канала на {guild.name}: {e}")
 
     if not auto_update_loop.is_running():
         auto_update_loop.start()
@@ -232,41 +230,42 @@ async def on_message(message):
     await bot.process_commands(message)
 
 
-@bot.command(name="stats")
-async def stats_command(ctx):
-    rows = await get_stats(ctx.guild.id, "today")
-    embed = build_stats_embed(ctx.guild, rows, "today")
-    view = StatsView(ctx.guild, "today", message_ref=(ctx.channel.id, 0))
+@bot.tree.command(name="stats", description="Показать статистику сервера")
+async def stats_slash(interaction: discord.Interaction):
+    rows = await get_stats(interaction.guild.id, "today")
+    embed = build_stats_embed(interaction.guild, rows, "today")
+    view = StatsView(interaction.guild, "today")
 
     if WEBHOOK_URL:
+        await interaction.response.send_message("Отправляю статистику...", ephemeral=True)
         channel_id, message_id = await send_embed_via_webhook(embed, view)
-        view.message_ref = (channel_id, message_id)
         AUTO_MESSAGES[(channel_id, message_id)] = {
             "period": "today",
             "last_hash": None,
-            "guild_id": ctx.guild.id,
+            "guild_id": interaction.guild.id,
         }
     else:
-        msg = await ctx.send(embed=embed, view=view)
-        view.message_ref = (ctx.channel.id, msg.id)
-        AUTO_MESSAGES[(ctx.channel.id, msg.id)] = {
+        await interaction.response.send_message(embed=embed, view=view)
+        msg = await interaction.original_response()
+        AUTO_MESSAGES[(msg.channel.id, msg.id)] = {
             "period": "today",
             "last_hash": None,
-            "guild_id": ctx.guild.id,
+            "guild_id": interaction.guild.id,
         }
 
 
-@bot.command(name="level")
-async def level_command(ctx, member: discord.Member = None):
-    member = member or ctx.author
+@bot.tree.command(name="level", description="Показать карточку уровня")
+@app_commands.describe(member="Участник (по умолчанию — вы)")
+async def level_slash(interaction: discord.Interaction, member: discord.Member = None):
+    member = member or interaction.user
     messages, voice_seconds, live_xp, live_level, saved_xp, saved_level = \
-        await get_live_xp_breakdown(member.id, ctx.guild.id)
+        await get_live_xp_breakdown(member.id, interaction.guild.id)
 
     total_xp = max(live_xp, saved_xp)
     level = int((total_xp / 100) ** 0.5)
 
-    embed = build_level_embed(ctx.guild, member, total_xp, level, messages, voice_seconds)
-    await ctx.send(embed=embed)
+    embed = build_level_embed(interaction.guild, member, total_xp, level, messages, voice_seconds)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
 if __name__ == "__main__":
