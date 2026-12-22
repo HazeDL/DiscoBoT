@@ -13,6 +13,11 @@ from levels import (
     get_stats, build_stats_embed, build_level_embed,
     format_duration, plural, DB_PATH
 )
+from channels import (
+    ensure_channels, ensure_stats_message, ensure_level_messages,
+    get_saved_message, save_message,
+    STATS_CHANNEL_NAME, LEVELS_CHANNEL_NAME
+)
 
 load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
@@ -73,35 +78,60 @@ async def send_embed_via_webhook(embed, view=None):
 
 @tasks.loop(seconds=1)
 async def auto_update_loop():
-    if not AUTO_MESSAGES:
-        return
-    for key, info in list(AUTO_MESSAGES.items()):
-        channel_id, message_id = key
-        period = info["period"]
-        guild = bot.get_guild(info["guild_id"])
-        if not guild:
-            AUTO_MESSAGES.pop(key, None)
-            continue
-        try:
-            rows = await get_stats(guild.id, period)
-            embed = build_stats_embed(guild, rows, period)
-            new_hash = str(hash(embed.to_dict().__str__()))
-            if info.get("last_hash") == new_hash:
-                continue
-            channel = guild.get_channel(channel_id)
-            if not channel:
+    # 1. Обновляем сообщения статистики, отправленные через !stats
+    if AUTO_MESSAGES:
+        for key, info in list(AUTO_MESSAGES.items()):
+            channel_id, message_id = key
+            period = info["period"]
+            guild = bot.get_guild(info["guild_id"])
+            if not guild:
                 AUTO_MESSAGES.pop(key, None)
                 continue
-            message = await channel.fetch_message(message_id)
-            view = StatsView(guild, period, message_ref=(channel_id, message_id))
-            await message.edit(embed=embed, view=view)
-            AUTO_MESSAGES[key]["last_hash"] = new_hash
-        except discord.NotFound:
-            AUTO_MESSAGES.pop(key, None)
-        except discord.HTTPException as e:
-            if e.status == 429:
-                await asyncio.sleep(5)
-            continue
+            try:
+                rows = await get_stats(guild.id, period)
+                embed = build_stats_embed(guild, rows, period)
+                new_hash = str(hash(embed.to_dict().__str__()))
+                if info.get("last_hash") == new_hash:
+                    continue
+                channel = guild.get_channel(channel_id)
+                if not channel:
+                    AUTO_MESSAGES.pop(key, None)
+                    continue
+                message = await channel.fetch_message(message_id)
+                view = StatsView(guild, period, message_ref=(channel_id, message_id))
+                await message.edit(embed=embed, view=view)
+                AUTO_MESSAGES[key]["last_hash"] = new_hash
+            except discord.NotFound:
+                AUTO_MESSAGES.pop(key, None)
+            except discord.HTTPException as e:
+                if e.status == 429:
+                    await asyncio.sleep(5)
+                continue
+
+    # 2. Обновляем сообщения в каналах статистики и уровней
+    for guild in bot.guilds:
+        stats_ch = discord.utils.get(guild.text_channels, name=STATS_CHANNEL_NAME)
+        levels_ch = discord.utils.get(guild.text_channels, name=LEVELS_CHANNEL_NAME)
+
+        if stats_ch:
+            try:
+                msg_id = await get_saved_message(stats_ch.id, "stats")
+                if msg_id:
+                    rows = await get_stats(guild.id, "today")
+                    embed = build_stats_embed(guild, rows, "today")
+                    message = await stats_ch.fetch_message(msg_id)
+                    view = StatsView(guild, "today", message_ref=(stats_ch.id, msg_id))
+                    await message.edit(embed=embed, view=view)
+            except discord.NotFound:
+                await ensure_stats_message(bot, guild, stats_ch)
+            except discord.HTTPException:
+                pass
+
+        if levels_ch:
+            try:
+                await ensure_level_messages(bot, guild, levels_ch)
+            except discord.HTTPException:
+                pass
 
 
 @bot.event
@@ -109,6 +139,17 @@ async def on_ready():
     await init_db()
     print("DB path:", os.path.abspath(DB_PATH))
     await bot.change_presence(status=discord.Status.online)
+
+    for guild in bot.guilds:
+        try:
+            stats_ch, levels_ch = await ensure_channels(guild)
+            await ensure_stats_message(bot, guild, stats_ch)
+            await ensure_level_messages(bot, guild, levels_ch)
+        except discord.Forbidden:
+            print(f"Нет прав для создания каналов на сервере {guild.name}")
+        except discord.HTTPException as e:
+            print(f"Ошибка каналов на {guild.name}: {e}")
+
     if not auto_update_loop.is_running():
         auto_update_loop.start()
     print(f"Бот запущен как {bot.user}")
