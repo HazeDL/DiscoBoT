@@ -11,8 +11,7 @@ import aiosqlite
 load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
 WEBHOOK_URL = os.getenv("WEBHOOK_URL")
-
-DB_PATH = "bot.db"
+DB_PATH = os.getenv("DB_PATH", "bot.db")
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -21,11 +20,12 @@ intents.members = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
 
-# (channel_id, message_id) -> {"period": str, "last_embed_hash": str, "guild_id": int}
+# (channel_id, message_id) -> {"period": str, "last_hash": str, "guild_id": int}
 AUTO_MESSAGES = {}
 
 
 async def init_db():
+    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
     async with aiosqlite.connect(DB_PATH) as db:
         await db.executescript("""
             CREATE TABLE IF NOT EXISTS daily_stats (
@@ -197,7 +197,6 @@ class StatsView(discord.ui.View):
 
 
 async def send_embed_via_webhook(embed, view=None):
-    """Отправляет embed через вебхук и возвращает (channel_id, message_id)."""
     async with aiohttp.ClientSession() as session:
         webhook = discord.Webhook.from_url(WEBHOOK_URL, session=session)
         msg = await webhook.send(
@@ -246,6 +245,7 @@ async def auto_update_loop():
 @bot.event
 async def on_ready():
     await init_db()
+    print("DB path:", os.path.abspath(DB_PATH))
     await bot.change_presence(status=discord.Status.online)
     if not auto_update_loop.is_running():
         auto_update_loop.start()
