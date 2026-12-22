@@ -4,7 +4,6 @@ import datetime
 import discord
 import aiosqlite
 
-# База по умолчанию — /app/data/bot.db (относительно корня проекта)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DB_PATH = os.path.join(BASE_DIR, "data", "bot.db")
 DB_PATH = os.getenv("DB_PATH", DEFAULT_DB_PATH)
