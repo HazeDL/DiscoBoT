@@ -7,17 +7,24 @@ from levels import (
 )
 
 STATS_CHANNEL_NAME = "📊・статистика"
+LEVELS_CHANNEL_NAME = "🏆・уровни"
 
 
-async def ensure_stats_channel(guild):
-    channel = discord.utils.get(guild.text_channels, name=STATS_CHANNEL_NAME)
+async def ensure_channel(guild, name):
+    channel = discord.utils.get(guild.text_channels, name=name)
     if channel:
         return channel
     overwrites = {
         guild.default_role: discord.PermissionOverwrite(view_channel=True, send_messages=False),
         guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, embed_links=True),
     }
-    return await guild.create_text_channel(STATS_CHANNEL_NAME, overwrites=overwrites)
+    return await guild.create_text_channel(name, overwrites=overwrites)
+
+
+async def ensure_channels(guild):
+    stats_ch = await ensure_channel(guild, STATS_CHANNEL_NAME)
+    levels_ch = await ensure_channel(guild, LEVELS_CHANNEL_NAME)
+    return stats_ch, levels_ch
 
 
 async def get_saved_message(channel_id, key):
@@ -58,3 +65,32 @@ async def ensure_stats_message(bot, guild, stats_ch):
     embed = build_stats_embed(guild, rows, "today")
     msg = await stats_ch.send(embed=embed)
     await save_message(stats_ch.id, "stats", msg.id)
+
+
+async def ensure_level_messages(bot, guild, levels_ch):
+    rows = await get_stats(guild.id, "all")
+    active_ids = {uid for uid, _, _ in rows}
+
+    for uid in active_ids:
+        member = guild.get_member(uid)
+        if not member or member.bot:
+            continue
+
+        messages, voice_seconds, live_xp, live_level, saved_xp, saved_level = \
+            await get_live_xp_breakdown(uid, guild.id)
+
+        total_xp = max(live_xp, saved_xp)
+        level = int((total_xp / 100) ** 0.5)
+
+        embed = build_level_embed(guild, member, total_xp, level, messages, voice_seconds)
+
+        msg_id = await get_saved_message(levels_ch.id, f"level_{uid}")
+        if msg_id:
+            try:
+                msg = await levels_ch.fetch_message(msg_id)
+                await msg.edit(embed=embed)
+                continue
+            except discord.NotFound:
+                pass
+        msg = await levels_ch.send(embed=embed)
+        await save_message(levels_ch.id, f"level_{uid}", msg.id)
