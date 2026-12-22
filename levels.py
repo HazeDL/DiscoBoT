@@ -26,6 +26,10 @@ async def init_db():
                 channel_id INTEGER, join_time INTEGER,
                 PRIMARY KEY (user_id, guild_id)
             );
+            CREATE TABLE IF NOT EXISTS bot_messages (
+                channel_id INTEGER, key TEXT, message_id INTEGER,
+                PRIMARY KEY (channel_id, key)
+            );
         """)
         await db.commit()
 
@@ -111,6 +115,43 @@ async def get_stats(guild_id, period="today"):
         key=lambda x: (x[1] + x[2] / 60),
         reverse=True
     )
+
+
+async def get_live_xp_breakdown(user_id, guild_id):
+    """
+    Возвращает (messages, voice_seconds, total_xp_live, level_live, saved_total_xp, saved_level).
+    Учитывает как сохранённую статистику (daily_stats), так и текущую голосовую сессию.
+    """
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT COALESCE(SUM(messages),0), COALESCE(SUM(voice_seconds),0) "
+            "FROM daily_stats WHERE user_id=? AND guild_id=?",
+            (user_id, guild_id)
+        ) as cur:
+            msg_row = await cur.fetchone()
+        messages, saved_voice = msg_row if msg_row else (0, 0)
+
+        # Живая голосовая сессия
+        async with db.execute(
+            "SELECT join_time FROM voice_sessions WHERE user_id=? AND guild_id=?",
+            (user_id, guild_id)
+        ) as cur:
+            session = await cur.fetchone()
+
+    live_voice = 0
+    if session:
+        now = int(time.time())
+        live_voice = max(now - session[0], 0)
+
+    total_voice = saved_voice + live_voice
+    live_xp = messages * 1 + (total_voice // 60) * 1
+    level_live = int((live_xp / 100) ** 0.5)
+
+    # Сохранённые значения user_levels (для сравнения/отладки)
+    saved = await get_user_level(user_id, guild_id)
+    saved_xp, saved_level = saved if saved else (0, 0)
+
+    return messages, total_voice, live_xp, level_live, saved_xp, saved_level
 
 
 def plural(n, one, few, many):
