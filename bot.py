@@ -11,7 +11,7 @@ import aiosqlite
 from levels import (
     init_db, add_xp, get_user_level, get_live_voice_seconds,
     get_stats, build_stats_embed, build_level_embed,
-    format_duration, plural, DB_PATH
+    get_live_xp_breakdown, format_duration, plural, DB_PATH
 )
 from channels import (
     ensure_channels, ensure_stats_message, ensure_level_messages,
@@ -261,17 +261,11 @@ async def stats_command(ctx):
 @bot.command(name="level")
 async def level_command(ctx, member: discord.Member = None):
     member = member or ctx.author
-    row = await get_user_level(member.id, ctx.guild.id)
-    total_xp, level = row if row else (0, 0)
+    messages, voice_seconds, live_xp, live_level, saved_xp, saved_level = \
+        await get_live_xp_breakdown(member.id, ctx.guild.id)
 
-    rows = await get_stats(ctx.guild.id, "all")
-    messages = 0
-    voice_seconds = 0
-    for uid, msg, voice in rows:
-        if uid == member.id:
-            messages = msg
-            voice_seconds = voice
-            break
+    total_xp = max(live_xp, saved_xp)
+    level = int((total_xp / 100) ** 0.5)
 
     embed = build_level_embed(ctx.guild, member, total_xp, level, messages, voice_seconds)
     await ctx.send(embed=embed)
