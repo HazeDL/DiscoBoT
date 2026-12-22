@@ -78,7 +78,6 @@ async def send_embed_via_webhook(embed, view=None):
 
 @tasks.loop(seconds=1)
 async def auto_update_loop():
-    # 1. Обновляем сообщения статистики, отправленные через !stats
     if AUTO_MESSAGES:
         for key, info in list(AUTO_MESSAGES.items()):
             channel_id, message_id = key
@@ -108,7 +107,6 @@ async def auto_update_loop():
                     await asyncio.sleep(5)
                 continue
 
-    # 2. Обновляем сообщения в каналах статистики и уровней
     for guild in bot.guilds:
         stats_ch = discord.utils.get(guild.text_channels, name=STATS_CHANNEL_NAME)
         levels_ch = discord.utils.get(guild.text_channels, name=LEVELS_CHANNEL_NAME)
