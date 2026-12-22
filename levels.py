@@ -119,8 +119,8 @@ async def get_stats(guild_id, period="today"):
 
 async def get_live_xp_breakdown(user_id, guild_id):
     """
-    Возвращает (messages, voice_seconds, total_xp_live, level_live, saved_total_xp, saved_level).
-    Учитывает как сохранённую статистику (daily_stats), так и текущую голосовую сессию.
+    Возвращает (messages, voice_seconds, live_xp, live_level, saved_xp, saved_level).
+    Учитывает daily_stats (сохранённое) + текущую сессию voice_sessions (живое время).
     """
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute(
@@ -131,7 +131,6 @@ async def get_live_xp_breakdown(user_id, guild_id):
             msg_row = await cur.fetchone()
         messages, saved_voice = msg_row if msg_row else (0, 0)
 
-        # Живая голосовая сессия
         async with db.execute(
             "SELECT join_time FROM voice_sessions WHERE user_id=? AND guild_id=?",
             (user_id, guild_id)
@@ -147,7 +146,6 @@ async def get_live_xp_breakdown(user_id, guild_id):
     live_xp = messages * 1 + (total_voice // 60) * 1
     level_live = int((live_xp / 100) ** 0.5)
 
-    # Сохранённые значения user_levels (для сравнения/отладки)
     saved = await get_user_level(user_id, guild_id)
     saved_xp, saved_level = saved if saved else (0, 0)
 
