@@ -4,7 +4,10 @@ import datetime
 import discord
 import aiosqlite
 
-DB_PATH = os.getenv("DB_PATH", "bot.db")
+# База по умолчанию — /app/data/bot.db (относительно корня проекта)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_DB_PATH = os.path.join(BASE_DIR, "data", "bot.db")
+DB_PATH = os.getenv("DB_PATH", DEFAULT_DB_PATH)
 
 
 async def init_db():
@@ -118,10 +121,6 @@ async def get_stats(guild_id, period="today"):
 
 
 async def get_live_xp_breakdown(user_id, guild_id):
-    """
-    Возвращает (messages, voice_seconds, live_xp, live_level, saved_xp, saved_level).
-    Учитывает daily_stats (сохранённое) + текущую сессию voice_sessions (живое время).
-    """
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute(
             "SELECT COALESCE(SUM(messages),0), COALESCE(SUM(voice_seconds),0) "
