@@ -121,6 +121,31 @@ async def get_stats(guild_id, period="today"):
     )[:10]
 
 
+def plural(n, one, few, many):
+    n = abs(n) % 100
+    if 11 <= n <= 19:
+        return many
+    n %= 10
+    if n == 1:
+        return one
+    if 2 <= n <= 4:
+        return few
+    return many
+
+
+def format_duration(total_seconds: int) -> str:
+    total_seconds = int(total_seconds)
+    hours, rem = divmod(total_seconds, 3600)
+    minutes, seconds = divmod(rem, 60)
+    parts = []
+    if hours:
+        parts.append(f"{hours} {plural(hours, 'час', 'часа', 'часов')}")
+    if minutes or hours:
+        parts.append(f"{minutes} {plural(minutes, 'минута', 'минуты', 'минут')}")
+    parts.append(f"{seconds} {plural(seconds, 'секунда', 'секунды', 'секунд')}")
+    return " ".join(parts)
+
+
 def build_stats_embed(guild, rows, period):
     titles = {
         "today": "Статистика сервера за сегодня",
@@ -144,14 +169,16 @@ def build_stats_embed(guild, rows, period):
         for i, (uid, msg, voice) in enumerate(rows, 1):
             member = guild.get_member(uid)
             name = member.display_name if member else f"User {uid}"
-            minutes, seconds = divmod(voice, 60)
-            lines.append(f"**{i}. {name}** — {msg} сообщений, {minutes} мин. {seconds} сек. в голосе")
+            duration_str = format_duration(voice)
+            msg_str = f"{msg} {plural(msg, 'сообщение', 'сообщения', 'сообщений')}"
+            lines.append(f"{i}. **{name}** - `{msg_str}`, `{duration_str}`")
         top_value = "\n".join(lines)
         total_msgs = sum(m for _, m, _ in rows)
-        total_voice = sum(v for _, _, v in rows) // 60
+        total_voice = sum(v for _, _, v in rows)
+        total_msgs_str = f"{total_msgs} {plural(total_msgs, 'сообщение', 'сообщения', 'сообщений')}"
         description = (
-            f"За {span} участники отправили **{total_msgs}** сообщений "
-            f"и провели в голосовых каналах **{total_voice}** минут."
+            f"За {span} участники отправили `{total_msgs_str}` "
+            f"и провели в голосовых каналах `{format_duration(total_voice)}`."
         )
         summary = "Данные автоматически пересчитываются в реальном времени."
 
@@ -209,7 +236,7 @@ async def send_embed_via_webhook(embed, view=None):
         return msg.channel.id, msg.id
 
 
-@tasks.loop(seconds=2)
+@tasks.loop(seconds=1)
 async def auto_update_loop():
     if not AUTO_MESSAGES:
         return
