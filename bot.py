@@ -15,7 +15,7 @@ from levels import (
     get_live_xp_breakdown, format_duration, plural, DB_PATH
 )
 from channels import (
-    ensure_channels, ensure_stats_message, ensure_level_messages,
+    ensure_channels, ensure_stats_message,
     get_saved_message, save_message,
     STATS_CHANNEL_NAME, LEVELS_CHANNEL_NAME
 )
@@ -79,7 +79,6 @@ async def send_embed_via_webhook(embed, view=None):
 
 @tasks.loop(seconds=1)
 async def auto_update_loop():
-    # обновление !stats / /stats сообщений через вебхук
     if AUTO_MESSAGES:
         for key, info in list(AUTO_MESSAGES.items()):
             channel_id, message_id = key
@@ -109,11 +108,8 @@ async def auto_update_loop():
                     await asyncio.sleep(5)
                 continue
 
-    # обновление каналов статистики и уровней
     for guild in bot.guilds:
         stats_ch = discord.utils.get(guild.text_channels, name=STATS_CHANNEL_NAME)
-        levels_ch = discord.utils.get(guild.text_channels, name=LEVELS_CHANNEL_NAME)
-
         if stats_ch:
             try:
                 msg_id = await get_saved_message(stats_ch.id, "stats")
@@ -125,12 +121,6 @@ async def auto_update_loop():
                     await message.edit(embed=embed, view=view)
             except discord.NotFound:
                 await ensure_stats_message(bot, guild, stats_ch)
-            except discord.HTTPException:
-                pass
-
-        if levels_ch:
-            try:
-                await ensure_level_messages(bot, guild, levels_ch)
             except discord.HTTPException:
                 pass
 
@@ -151,7 +141,6 @@ async def on_ready():
         try:
             stats_ch, levels_ch = await ensure_channels(guild)
             await ensure_stats_message(bot, guild, stats_ch)
-            await ensure_level_messages(bot, guild, levels_ch)
         except discord.Forbidden:
             print(f"Нет прав для создания каналов на сервере {guild.name}")
         except discord.HTTPException as e:
