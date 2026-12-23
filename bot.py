@@ -15,9 +15,9 @@ from levels import (
     get_live_xp_breakdown, format_duration, plural, DB_PATH
 )
 from channels import (
-    ensure_channels, ensure_stats_message,
+    ensure_stats_channel, ensure_stats_message,
     get_saved_message, save_message,
-    STATS_CHANNEL_NAME, LEVELS_CHANNEL_NAME
+    STATS_CHANNEL_NAME
 )
 
 load_dotenv()
@@ -55,13 +55,23 @@ class StatsView(discord.ui.View):
     async def today_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self.refresh(interaction, "today")
 
-    @discord.ui.button(label="Статистика за неделю", style=discord.ButtonStyle.primary)
-    async def week_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.refresh(interaction, "week")
-
     @discord.ui.button(label="Статистика за всё время", style=discord.ButtonStyle.secondary)
     async def all_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.refresh(interaction, "all")
+        rows = await get_stats(self.guild.id, "all")
+        embed = build_stats_embed(self.guild, rows, "all")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @discord.ui.button(label="Мой уровень", style=discord.ButtonStyle.primary)
+    async def my_level_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        member = interaction.user
+        messages, voice_seconds, live_xp, live_level, saved_xp, saved_level = \
+            await get_live_xp_breakdown(member.id, self.guild.id)
+
+        total_xp = max(live_xp, saved_xp)
+        level = int((total_xp / 100) ** 0.5)
+
+        embed = build_level_embed(self.guild, member, total_xp, level, messages, voice_seconds)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
 async def send_embed_via_webhook(embed, view=None):
@@ -120,7 +130,9 @@ async def auto_update_loop():
                     view = StatsView(guild, "today", message_ref=(stats_ch.id, msg_id))
                     await message.edit(embed=embed, view=view)
             except discord.NotFound:
-                await ensure_stats_message(bot, guild, stats_ch)
+                view = StatsView(guild, "today", message_ref=(stats_ch.id, 0))
+                msg = await ensure_stats_message(bot, guild, stats_ch, view)
+                view.message_ref = (stats_ch.id, msg.id)
             except discord.HTTPException:
                 pass
 
@@ -139,12 +151,14 @@ async def on_ready():
 
     for guild in bot.guilds:
         try:
-            stats_ch, levels_ch = await ensure_channels(guild)
-            await ensure_stats_message(bot, guild, stats_ch)
+            stats_ch = await ensure_stats_channel(guild)
+            view = StatsView(guild, "today")
+            msg = await ensure_stats_message(bot, guild, stats_ch, view)
+            view.message_ref = (stats_ch.id, msg.id)
         except discord.Forbidden:
-            print(f"Нет прав для создания каналов на сервере {guild.name}")
+            print(f"Нет прав для создания канала на сервере {guild.name}")
         except discord.HTTPException as e:
-            print(f"Ошибка каналов на {guild.name}: {e}")
+            print(f"Ошибка канала на {guild.name}: {e}")
 
     if not auto_update_loop.is_running():
         auto_update_loop.start()
