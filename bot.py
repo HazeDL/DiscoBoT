@@ -1,6 +1,7 @@
 import os
 import time
 import datetime
+from datetime import timezone, timedelta
 import asyncio
 import aiohttp
 import discord
@@ -8,7 +9,6 @@ from discord.ext import commands, tasks
 from discord import app_commands
 from dotenv import load_dotenv
 import aiosqlite
-
 from levels import (
     init_db, add_xp, get_user_level, get_live_voice_seconds,
     get_stats, build_stats_embed, build_level_embed,
@@ -30,8 +30,17 @@ intents.voice_states = True
 intents.members = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
-
 AUTO_MESSAGES = {}
+
+
+# =====================================================================
+#                ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ (МСК ВРЕМЯ)
+# =====================================================================
+def get_msk_time() -> str:
+    """Возвращает текущую дату и время по МСК (UTC+3) в формате Majestic"""
+    msk = timezone(timedelta(hours=3))
+    now = datetime.datetime.now(msk)
+    return now.strftime("Дата: %d.%m.%Y %H:%M")
 
 
 class StatsView(discord.ui.View):
@@ -66,10 +75,8 @@ class StatsView(discord.ui.View):
         member = interaction.user
         messages, voice_seconds, live_xp, live_level, saved_xp, saved_level = \
             await get_live_xp_breakdown(member.id, self.guild.id)
-
         total_xp = max(live_xp, saved_xp)
         level = int((total_xp / 100) ** 0.5)
-
         embed = build_level_embed(self.guild, member, total_xp, level, messages, voice_seconds)
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
@@ -117,7 +124,6 @@ async def auto_update_loop():
                 if e.status == 429:
                     await asyncio.sleep(5)
                 continue
-
     for guild in bot.guilds:
         stats_ch = discord.utils.get(guild.text_channels, name=STATS_CHANNEL_NAME)
         if stats_ch:
@@ -142,13 +148,11 @@ async def on_ready():
     await init_db()
     print("DB path:", os.path.abspath(DB_PATH))
     await bot.change_presence(status=discord.Status.online)
-
     try:
         synced = await bot.tree.sync()
         print(f"Synced {len(synced)} command(s)")
     except Exception as e:
         print(f"Sync error: {e}")
-
     for guild in bot.guilds:
         try:
             stats_ch = await ensure_stats_channel(guild)
@@ -159,7 +163,6 @@ async def on_ready():
             print(f"Нет прав для создания канала на сервере {guild.name}")
         except discord.HTTPException as e:
             print(f"Ошибка канала на {guild.name}: {e}")
-
     if not auto_update_loop.is_running():
         auto_update_loop.start()
     print(f"Бот запущен как {bot.user}")
@@ -226,7 +229,6 @@ async def on_message(message):
         return
     if message.webhook_id is not None:
         return
-
     today = time.strftime("%Y-%m-%d")
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("""
@@ -236,20 +238,21 @@ async def on_message(message):
             DO UPDATE SET messages = messages + 1
         """, (message.author.id, message.guild.id, today))
         await db.commit()
-
     leveled_up = await add_xp(message.author.id, message.guild.id, 1)
     if leveled_up:
         await message.channel.send(f"🎉 {message.author.mention} достиг нового уровня!")
-
     await bot.process_commands(message)
 
+
+# =====================================================================
+#                     КОМАНДЫ СТАТИСТИКИ
+# =====================================================================
 
 @bot.tree.command(name="stats", description="Показать статистику сервера")
 async def stats_slash(interaction: discord.Interaction):
     rows = await get_stats(interaction.guild.id, "today")
     embed = build_stats_embed(interaction.guild, rows, "today")
     view = StatsView(interaction.guild, "today")
-
     if WEBHOOK_URL:
         await interaction.response.send_message("Отправляю статистику...", ephemeral=True)
         channel_id, message_id = await send_embed_via_webhook(embed, view)
@@ -274,12 +277,134 @@ async def level_slash(interaction: discord.Interaction, member: discord.Member =
     member = member or interaction.user
     messages, voice_seconds, live_xp, live_level, saved_xp, saved_level = \
         await get_live_xp_breakdown(member.id, interaction.guild.id)
-
     total_xp = max(live_xp, saved_xp)
     level = int((total_xp / 100) ** 0.5)
-
     embed = build_level_embed(interaction.guild, member, total_xp, level, messages, voice_seconds)
     await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+# =====================================================================
+#                      БЛОК: КАДРОВЫЙ АУДИТ
+# =====================================================================
+
+@bot.tree.command(name="повышение", description="Оформить отчет о повышении сотрудника")
+@app_commands.describe(
+    сотрудник="Сотрудник, которого вы повышаете",
+    с_ранга="Текущий ранг сотрудника",
+    на_ранг="Ранг, на который повышаете",
+    причина="Причина (отчет, канал, ссылка или текст)"
+)
+async def promotion_slash(
+    interaction: discord.Interaction,
+    сотрудник: discord.Member,
+    с_ранга: int,
+    на_ранг: int,
+    причина: str
+):
+    content = f"{interaction.user.mention} **повышает** {сотрудник.mention}"
+
+    embed = discord.Embed(
+        title="📩 Отчет о повышении сотрудника",
+        color=discord.Color.from_rgb(43, 45, 49)
+    )
+
+    embed.description = (
+        f">>> **Причина повышения:** {причина}\n"
+        f"**Повышен'а с ранга** `{с_ранга}` **на** `{на_ранг}` **ранг**"
+    )
+
+    embed.add_field(name="Повышен'а :", value=сотрудник.mention, inline=True)
+    embed.add_field(name="Имя Фамилия :", value=сотрудник.display_name, inline=True)
+    embed.add_field(name="Discord ID :", value=str(сотрудник.id), inline=True)
+
+    embed.add_field(name="Повышает :", value=interaction.user.mention, inline=True)
+    embed.add_field(name="Имя Фамилия :", value=interaction.user.display_name, inline=True)
+    embed.add_field(name="Discord ID :", value=str(interaction.user.id), inline=True)
+
+    embed.set_footer(text=get_msk_time())
+
+    await interaction.response.send_message(content=content, embed=embed)
+
+
+@bot.tree.command(name="увольнение", description="Оформить отчет об увольнении сотрудника")
+@app_commands.describe(
+    сотрудник="Сотрудник, которого вы увольняете",
+    ранг="Ранг, с которого увольняется сотрудник",
+    причина="Статья устава / ТК / причина увольнения и ссылка"
+)
+async def dismissal_slash(
+    interaction: discord.Interaction,
+    сотрудник: discord.Member,
+    ранг: int,
+    причина: str
+):
+    content = f"{interaction.user.mention} **увольняет** {сотрудник.mention}"
+
+    embed = discord.Embed(
+        title="📩 Отчет об увольнении сотрудника",
+        color=discord.Color.from_rgb(43, 45, 49)
+    )
+
+    embed.description = (
+        f">>> **Причина увольнения:** {причина}\n"
+        f"**Уволен'а с** `{ранг}` **ранга**"
+    )
+
+    embed.add_field(name="Уволен'а :", value=сотрудник.mention, inline=True)
+    embed.add_field(name="Имя Фамилия :", value=сотрудник.display_name, inline=True)
+    embed.add_field(name="Discord ID :", value=str(сотрудник.id), inline=True)
+
+    embed.add_field(name="Уволил :", value=interaction.user.mention, inline=True)
+    embed.add_field(name="Имя Фамилия :", value=interaction.user.display_name, inline=True)
+    embed.add_field(name="Discord ID :", value=str(interaction.user.id), inline=True)
+
+    embed.set_footer(text=get_msk_time())
+
+    await interaction.response.send_message(content=content, embed=embed)
+
+
+@bot.tree.command(name="перевод", description="Оформить отчет о переводе сотрудника")
+@app_commands.describe(
+    сотрудник="Сотрудник, которого переводят",
+    с_ранга="Текущий ранг сотрудника",
+    на_ранг="Ранг, на который переводится",
+    откуда="Отдел или организация, откуда переводится",
+    куда="Новый отдел или организация",
+    причина="Причина перевода / ссылка на одобрение"
+)
+async def transfer_slash(
+    interaction: discord.Interaction,
+    сотрудник: discord.Member,
+    с_ранга: int,
+    на_ранг: int,
+    откуда: str,
+    куда: str,
+    причина: str
+):
+    content = f"{interaction.user.mention} **переводит** {сотрудник.mention}"
+
+    embed = discord.Embed(
+        title="📩 Отчет о переводе сотрудника",
+        color=discord.Color.from_rgb(43, 45, 49)
+    )
+
+    embed.description = (
+        f">>> **Причина перевода:** {причина}\n"
+        f"**Переведен'а из** `{откуда}` **в** `{куда}`\n"
+        f"**Переведен'а с ранга** `{с_ранга}` **на** `{на_ранг}` **ранг**"
+    )
+
+    embed.add_field(name="Переведен'а :", value=сотрудник.mention, inline=True)
+    embed.add_field(name="Имя Фамилия :", value=сотрудник.display_name, inline=True)
+    embed.add_field(name="Discord ID :", value=str(сотрудник.id), inline=True)
+
+    embed.add_field(name="Перевел :", value=interaction.user.mention, inline=True)
+    embed.add_field(name="Имя Фамилия :", value=interaction.user.display_name, inline=True)
+    embed.add_field(name="Discord ID :", value=str(interaction.user.id), inline=True)
+
+    embed.set_footer(text=get_msk_time())
+
+    await interaction.response.send_message(content=content, embed=embed)
 
 
 if __name__ == "__main__":
