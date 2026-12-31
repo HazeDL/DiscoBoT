@@ -35,7 +35,7 @@ AUTO_MESSAGES = {}
 
 
 def get_msk_time() -> str:
-    """Возвращает текущую дату и время по МСК (UTC+3)"""
+    """Возвращает текущую дату и время по МСК (UTC+3) в формате Majestic"""
     msk = timezone(timedelta(hours=3))
     now = datetime.datetime.now(msk)
     return now.strftime("Дата: %d.%m.%Y %H:%M")
@@ -92,7 +92,6 @@ async def send_embed_via_webhook(embed, view=None):
         return msg.channel.id, msg.id
 
 
-# Интервал увеличен до 10 секунд, чтобы избежать Rate Limit от Discord
 @tasks.loop(seconds=10)
 async def auto_update_loop():
     if AUTO_MESSAGES:
@@ -149,14 +148,16 @@ async def on_ready():
     print("DB path:", os.path.abspath(DB_PATH))
     await bot.change_presence(status=discord.Status.online)
 
-    # МГНОВЕННАЯ СИНХРОНИЗАЦИЯ КОМАНД ДЛЯ КАЖДОГО СЕРВЕРА
-    for guild in bot.guilds:
-        try:
-            bot.tree.copy_global_to(guild=guild)
-            synced = await bot.tree.sync(guild=guild)
-            print(f"Синхронизировано {len(synced)} команд на сервере: {guild.name}")
-        except Exception as e:
-            print(f"Ошибка синхронизации на {guild.name}: {e}")
+    # Исправление дублирования команд:
+    # Удаляем локальные копии команд с серверов и регистрируем только один общий глобальный список
+    try:
+        for guild in bot.guilds:
+            bot.tree.clear_commands(guild=guild)
+            await bot.tree.sync(guild=guild)
+        synced = await bot.tree.sync()
+        print(f"Успешно синхронизировано {len(synced)} уникальных команд")
+    except Exception as e:
+        print(f"Ошибка синхронизации команд: {e}")
 
     for guild in bot.guilds:
         try:
@@ -251,7 +252,7 @@ async def on_message(message):
 
 
 # =====================================================================
-#                      КОМАНДЫ СТАТИСТИКИ
+#                     КОМАНДЫ СТАТИСТИКИ
 # =====================================================================
 
 @bot.tree.command(name="stats", description="Показать статистику сервера")
@@ -293,11 +294,66 @@ async def level_slash(interaction: discord.Interaction, member: discord.Member =
 #                      БЛОК: КАДРОВЫЙ АУДИТ
 # =====================================================================
 
+# 1. ПРИНЯТИЕ
+@bot.tree.command(name="принятие", description="Оформить отчет о принятии нового сотрудника")
+@app_commands.describe(
+    сотрудник="Новый сотрудник",
+    ранг="Ранг, на который принимается сотрудник",
+    роль="Начальная роль сотрудника",
+    причина="Причина (собеседование, заявка и т.д.)"
+)
+async def hire_slash(
+    interaction: discord.Interaction,
+    сотрудник: discord.Member,
+    ранг: int,
+    роль: discord.Role,
+    причина: str
+):
+    # Выдача роли сотруднику
+    try:
+        await сотрудник.add_roles(роль, reason=f"Кадровый аудит: принятие ({interaction.user})")
+    except discord.Forbidden:
+        await interaction.response.send_message(
+            "⚠️ Ошибка прав: роль бота находится ниже выдаваемой роли!",
+            ephemeral=True
+        )
+        return
+
+    content = f"{interaction.user.mention} **принимает** {сотрудник.mention}"
+
+    embed = discord.Embed(
+        title="📩 Отчет о принятии сотрудника",
+        color=discord.Color.from_rgb(43, 45, 49)
+    )
+
+    embed.description = (
+        f">>> **Причина принятия:** {причина}\n"
+        f"**Принят'а на** `{ранг}` **ранг**"
+    )
+
+    # 1 ряд: Принятый сотрудник
+    embed.add_field(name="Принят'а :", value=сотрудник.mention, inline=True)
+    embed.add_field(name="Имя Фамилия :", value=сотрудник.display_name, inline=True)
+    embed.add_field(name="Discord ID :", value=str(сотрудник.id), inline=True)
+
+    # 2 ряд: Кто принял
+    embed.add_field(name="Принял :", value=interaction.user.mention, inline=True)
+    embed.add_field(name="Имя Фамилия :", value=interaction.user.display_name, inline=True)
+    embed.add_field(name="Discord ID :", value=str(interaction.user.id), inline=True)
+
+    embed.set_footer(text=get_msk_time())
+
+    await interaction.response.send_message(content=content, embed=embed)
+
+
+# 2. ПОВЫШЕНИЕ (со сменой ролей)
 @bot.tree.command(name="повышение", description="Оформить отчет о повышении сотрудника")
 @app_commands.describe(
     сотрудник="Сотрудник, которого вы повышаете",
     с_ранга="Текущий ранг сотрудника",
     на_ранг="Ранг, на который повышаете",
+    старая_роль="Текущая роль сотрудника (будет снята)",
+    новая_роль="Новая роль сотрудника (будет выдана)",
     причина="Причина (отчет, канал, ссылка или текст)"
 )
 async def promotion_slash(
@@ -305,8 +361,22 @@ async def promotion_slash(
     сотрудник: discord.Member,
     с_ранга: int,
     на_ранг: int,
+    старая_роль: discord.Role,
+    новая_роль: discord.Role,
     причина: str
 ):
+    # Смена ролей
+    try:
+        if старая_роль in сотрудник.roles:
+            await сотрудник.remove_roles(старая_роль, reason=f"Кадровый аудит: повышение ({interaction.user})")
+        await сотрудник.add_roles(новая_роль, reason=f"Кадровый аудит: повышение ({interaction.user})")
+    except discord.Forbidden:
+        await interaction.response.send_message(
+            "⚠️ Ошибка прав: роль бота находится ниже изменяемых ролей!",
+            ephemeral=True
+        )
+        return
+
     content = f"{interaction.user.mention} **повышает** {сотрудник.mention}"
 
     embed = discord.Embed(
@@ -332,6 +402,59 @@ async def promotion_slash(
     await interaction.response.send_message(content=content, embed=embed)
 
 
+# 3. ПЕРЕВОД (без рангов, со сменой ролей)
+@bot.tree.command(name="перевод", description="Оформить отчет о переводе сотрудника")
+@app_commands.describe(
+    сотрудник="Сотрудник, которого переводят",
+    старая_роль="Текущая роль/отдел (будет снята)",
+    новая_роль="Новая роль/отдел (будет выдана)",
+    причина="Причина перевода / ссылка на одобрение"
+)
+async def transfer_slash(
+    interaction: discord.Interaction,
+    сотрудник: discord.Member,
+    старая_роль: discord.Role,
+    новая_роль: discord.Role,
+    причина: str
+):
+    # Смена ролей
+    try:
+        if старая_роль in сотрудник.roles:
+            await сотрудник.remove_roles(старая_роль, reason=f"Кадровый аудит: перевод ({interaction.user})")
+        await сотрудник.add_roles(новая_роль, reason=f"Кадровый аудит: перевод ({interaction.user})")
+    except discord.Forbidden:
+        await interaction.response.send_message(
+            "⚠️ Ошибка прав: роль бота находится ниже изменяемых ролей!",
+            ephemeral=True
+        )
+        return
+
+    content = f"{interaction.user.mention} **переводит** {сотрудник.mention}"
+
+    embed = discord.Embed(
+        title="📩 Отчет о переводе сотрудника",
+        color=discord.Color.from_rgb(43, 45, 49)
+    )
+
+    embed.description = (
+        f">>> **Причина перевода:** {причина}\n"
+        f"**Переведен'а из** `{старая_роль.name}` **в** `{новая_роль.name}`"
+    )
+
+    embed.add_field(name="Переведен'а :", value=сотрудник.mention, inline=True)
+    embed.add_field(name="Имя Фамилия :", value=сотрудник.display_name, inline=True)
+    embed.add_field(name="Discord ID :", value=str(сотрудник.id), inline=True)
+
+    embed.add_field(name="Перевел :", value=interaction.user.mention, inline=True)
+    embed.add_field(name="Имя Фамилия :", value=interaction.user.display_name, inline=True)
+    embed.add_field(name="Discord ID :", value=str(interaction.user.id), inline=True)
+
+    embed.set_footer(text=get_msk_time())
+
+    await interaction.response.send_message(content=content, embed=embed)
+
+
+# 4. УВОЛЬНЕНИЕ
 @bot.tree.command(name="увольнение", description="Оформить отчет об увольнении сотрудника")
 @app_commands.describe(
     сотрудник="Сотрудник, которого вы увольняете",
@@ -361,50 +484,6 @@ async def dismissal_slash(
     embed.add_field(name="Discord ID :", value=str(сотрудник.id), inline=True)
 
     embed.add_field(name="Уволил :", value=interaction.user.mention, inline=True)
-    embed.add_field(name="Имя Фамилия :", value=interaction.user.display_name, inline=True)
-    embed.add_field(name="Discord ID :", value=str(interaction.user.id), inline=True)
-
-    embed.set_footer(text=get_msk_time())
-
-    await interaction.response.send_message(content=content, embed=embed)
-
-
-@bot.tree.command(name="перевод", description="Оформить отчет о переводе сотрудника")
-@app_commands.describe(
-    сотрудник="Сотрудник, которого переводят",
-    с_ранга="Текущий ранг сотрудника",
-    на_ранг="Ранг, на который переводится",
-    откуда="Отдел или организация, откуда переводится",
-    куда="Новый отдел или организация",
-    причина="Причина перевода / ссылка на одобрение"
-)
-async def transfer_slash(
-    interaction: discord.Interaction,
-    сотрудник: discord.Member,
-    с_ранга: int,
-    на_ранг: int,
-    откуда: str,
-    куда: str,
-    причина: str
-):
-    content = f"{interaction.user.mention} **переводит** {сотрудник.mention}"
-
-    embed = discord.Embed(
-        title="📩 Отчет о переводе сотрудника",
-        color=discord.Color.from_rgb(43, 45, 49)
-    )
-
-    embed.description = (
-        f">>> **Причина перевода:** {причина}\n"
-        f"**Переведен'а из** `{откуда}` **в** `{куда}`\n"
-        f"**Переведен'а с ранга** `{с_ранга}` **на** `{на_ранг}` **ранг**"
-    )
-
-    embed.add_field(name="Переведен'а :", value=сотрудник.mention, inline=True)
-    embed.add_field(name="Имя Фамилия :", value=сотрудник.display_name, inline=True)
-    embed.add_field(name="Discord ID :", value=str(сотрудник.id), inline=True)
-
-    embed.add_field(name="Перевел :", value=interaction.user.mention, inline=True)
     embed.add_field(name="Имя Фамилия :", value=interaction.user.display_name, inline=True)
     embed.add_field(name="Discord ID :", value=str(interaction.user.id), inline=True)
 
