@@ -9,6 +9,7 @@ from discord.ext import commands, tasks
 from discord import app_commands
 from dotenv import load_dotenv
 import aiosqlite
+
 from levels import (
     init_db, add_xp, get_user_level, get_live_voice_seconds,
     get_stats, build_stats_embed, build_level_embed,
@@ -33,11 +34,8 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 AUTO_MESSAGES = {}
 
 
-# =====================================================================
-#                ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ (МСК ВРЕМЯ)
-# =====================================================================
 def get_msk_time() -> str:
-    """Возвращает текущую дату и время по МСК (UTC+3) в формате Majestic"""
+    """Возвращает текущую дату и время по МСК (UTC+3)"""
     msk = timezone(timedelta(hours=3))
     now = datetime.datetime.now(msk)
     return now.strftime("Дата: %d.%m.%Y %H:%M")
@@ -94,7 +92,8 @@ async def send_embed_via_webhook(embed, view=None):
         return msg.channel.id, msg.id
 
 
-@tasks.loop(seconds=1)
+# Интервал увеличен до 10 секунд, чтобы избежать Rate Limit от Discord
+@tasks.loop(seconds=10)
 async def auto_update_loop():
     if AUTO_MESSAGES:
         for key, info in list(AUTO_MESSAGES.items()):
@@ -122,8 +121,9 @@ async def auto_update_loop():
                 AUTO_MESSAGES.pop(key, None)
             except discord.HTTPException as e:
                 if e.status == 429:
-                    await asyncio.sleep(5)
+                    await asyncio.sleep(10)
                 continue
+
     for guild in bot.guilds:
         stats_ch = discord.utils.get(guild.text_channels, name=STATS_CHANNEL_NAME)
         if stats_ch:
@@ -148,11 +148,16 @@ async def on_ready():
     await init_db()
     print("DB path:", os.path.abspath(DB_PATH))
     await bot.change_presence(status=discord.Status.online)
-    try:
-        synced = await bot.tree.sync()
-        print(f"Synced {len(synced)} command(s)")
-    except Exception as e:
-        print(f"Sync error: {e}")
+
+    # МГНОВЕННАЯ СИНХРОНИЗАЦИЯ КОМАНД ДЛЯ КАЖДОГО СЕРВЕРА
+    for guild in bot.guilds:
+        try:
+            bot.tree.copy_global_to(guild=guild)
+            synced = await bot.tree.sync(guild=guild)
+            print(f"Синхронизировано {len(synced)} команд на сервере: {guild.name}")
+        except Exception as e:
+            print(f"Ошибка синхронизации на {guild.name}: {e}")
+
     for guild in bot.guilds:
         try:
             stats_ch = await ensure_stats_channel(guild)
@@ -163,6 +168,7 @@ async def on_ready():
             print(f"Нет прав для создания канала на сервере {guild.name}")
         except discord.HTTPException as e:
             print(f"Ошибка канала на {guild.name}: {e}")
+
     if not auto_update_loop.is_running():
         auto_update_loop.start()
     print(f"Бот запущен как {bot.user}")
@@ -245,7 +251,7 @@ async def on_message(message):
 
 
 # =====================================================================
-#                     КОМАНДЫ СТАТИСТИКИ
+#                      КОМАНДЫ СТАТИСТИКИ
 # =====================================================================
 
 @bot.tree.command(name="stats", description="Показать статистику сервера")
